@@ -509,13 +509,23 @@ function nextItem(avoidCurrent = true) {
 
 let beepCtx = null;
 
-// Desktop-audio capture also records this page's own sounds (hint, chime, ticks, MIDI synth),
-// so detection ignores input until they've finished. The tail covers output + capture latency
-// and the analyser's 4096-sample window.
+// Desktop-audio capture also records this page's own sounds. The hint and MIDI synth can
+// imitate the target note, so desktop input is ignored until they finish. Short cues (tick,
+// advance beep, chime) have fixed pitches, so only detections of those pitch classes are
+// ignored — a cue never blinds detection of other notes. The tail covers output + capture
+// latency and the analyser's 4096-sample window.
 const SELF_SOUND_TAIL_MS = 300;
 let selfSoundUntil = 0;
+const cuePcUntil = new Float64Array(12);
 function markSelfSound(sec) {
   selfSoundUntil = Math.max(selfSoundUntil, performance.now() + sec * 1000 + SELF_SOUND_TAIL_MS);
+}
+function markCueSound(sec, freqs) {
+  const until = performance.now() + sec * 1000 + SELF_SOUND_TAIL_MS;
+  for (const f of freqs) {
+    const pc = ((Math.round(12 * Math.log2(f / 440) + 69) % 12) + 12) % 12;
+    cuePcUntil[pc] = Math.max(cuePcUntil[pc], until);
+  }
 }
 
 function ensureBeepCtx() {
@@ -524,7 +534,7 @@ function ensureBeepCtx() {
   return beepCtx;
 }
 
-function playTone(freq, vol = 0.2, dur = 0.5, type = 'triangle') {
+function playTone(freq, vol = 0.2, dur = 0.5, type = 'triangle', cue = false) {
   try {
     const ctx = ensureBeepCtx();
     const now = ctx.currentTime;
@@ -539,11 +549,11 @@ function playTone(freq, vol = 0.2, dur = 0.5, type = 'triangle') {
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
     osc.start(now);
     osc.stop(now + dur);
-    markSelfSound(dur);
+    if (cue) markCueSound(dur, [freq]); else markSelfSound(dur);
   } catch(e) {}
 }
 
-function playBeep(freq = 880, vol = 0.15, dur = 0.08) { playTone(freq, vol, dur, 'sine'); }
+function playBeep(freq = 880, vol = 0.15, dur = 0.08) { playTone(freq, vol, dur, 'sine', true); }
 function playTick()        { if (state.ticksEnabled) playBeep(660, 0.06, 0.04); }
 function playAdvanceBeep() { playBeep(880, 0.2,  0.12); }
 
@@ -564,7 +574,7 @@ function playCorrectChime() {
       osc.start(now + delay);
       osc.stop(now + delay + 0.5);
     });
-    markSelfSound(0.56);
+    markCueSound(0.56, [1047, 1319]);
   } catch(e) {}
 }
 
@@ -758,12 +768,14 @@ function startAudioPipeline(stream) {
 
     if (state.desktopActive && !heardAnything) {
       // Level during ignored frames is our own sound, so it can't count as heard
-      if (!ignoringSelf && Math.sqrt(lvl / floatData.length) >= getMicThreshold()) heardAnything = true;
+      const cueActive = desktopHearsSelf && cuePcUntil.some(u => now < u);
+      if (!ignoringSelf && !cueActive && Math.sqrt(lvl / floatData.length) >= getMicThreshold()) heardAnything = true;
       else quietMs += Math.min(now - lastTickAt, 100); // capped so pauses / hidden-tab gaps don't count
       lastTickAt = now;
       if (!heardAnything && quietMs > 10000) {
         heardAnything = true; // warn once per capture
-        showToast('Desktop audio is silent — your DAW must play through the computer’s default output (on Windows use WASAPI, MME or DirectX, not ASIO)', '🔇', 10000);
+        const where = desktopHearsSelf ? 'your default output device' : 'normal system audio';
+        showToast(`Desktop audio is silent — your DAW must play through ${where} (on Windows: MME, DirectX or WASAPI shared mode — not ASIO or exclusive mode)`, '🔇', 10000);
       }
     }
 
@@ -775,6 +787,11 @@ function startAudioPipeline(stream) {
     }
 
     const { result, detected } = evaluateAudio(floatData, byteFreqData, state.audioCtx.sampleRate, FFT_SIZE);
+    // Probably our own cue — skip the frame without disturbing the confirm count or hold timer
+    if (state.desktopActive && desktopHearsSelf && detected && now < cuePcUntil[SEMITONE_NAMES.indexOf(detected)]) {
+      state.audioLoop = requestAnimationFrame(audioTick);
+      return;
+    }
     if (!state.earMode) {
       if (result === lastResult && detected === lastDetected) {
         sameCount++;
@@ -845,7 +862,8 @@ function stopMic() {
 
 // ─── DESKTOP AUDIO ─────────────────────────────────────────────────────────
 
-const DESKTOP_AUDIO_SUPPORTED = !!navigator.mediaDevices?.getDisplayMedia;
+// Only Chromium browsers return display audio; CaptureController is a Chromium-only marker
+const DESKTOP_AUDIO_SUPPORTED = !!navigator.mediaDevices?.getDisplayMedia && 'CaptureController' in window;
 let desktopStarting = false;
 let desktopHearsSelf = true; // false when the browser confirms our own sounds are excluded from the capture
 
@@ -878,7 +896,7 @@ async function startDesktopAudio() {
   } catch (err) {
     if (err.name === 'NotAllowedError' && /system/i.test(err.message)) {
       showToast('Your OS blocked screen & audio capture — allow this browser in your privacy settings', '🔒', 7000);
-    } else if (err.name !== 'NotAllowedError' && err.name !== 'AbortError') {
+    } else if (err.name !== 'NotAllowedError') {
       console.warn('Desktop audio capture failed:', err);
       showToast('Couldn’t start desktop audio capture', '⚠️', 5000);
     }
@@ -888,13 +906,19 @@ async function startDesktopAudio() {
   }
 
   const track = stream.getAudioTracks()[0];
-  if (!track || track.readyState === 'ended' || state.mode === 'chord') {
+  if (state.mode === 'chord') { // switched to Chord/Ear while the picker was open
     stream.getTracks().forEach(t => t.stop());
-    if (!track) {
-      showToast('No audio was shared — pick “Entire screen” and turn on its audio switch (“Also share system audio”)', '🔇', 8000);
-    } else if (track.readyState === 'ended') {
+    return;
+  }
+  if (!track || track.readyState === 'ended') {
+    stream.getTracks().forEach(t => t.stop());
+    if (track) {
       // macOS hands back an already-ended track when system audio recording isn't allowed
       showToast('Audio capture was blocked — allow this browser under System Settings › Privacy & Security › Screen & System Audio Recording, then restart it', '🔒', 9000);
+    } else if (navigator.userAgentData?.platform === 'Linux') {
+      showToast('Chrome on Linux doesn’t share system audio — route your DAW into a virtual input device and use the mic button', '🔇', 9000);
+    } else {
+      showToast('No audio was shared — pick “Entire screen” (or your DAW’s window) and switch on its audio toggle before clicking Share', '🔇', 8000);
     }
     return;
   }
@@ -3140,7 +3164,7 @@ document.addEventListener('keydown', e => {
   if (e.code === 'ArrowLeft')  goBack();
   if (e.key === 's')           openPanel(panelApp);
   if (e.key === 'm') { if (state.micActive) stopMic(); else startMic(); }
-  if (e.key === 'd' && !e.ctrlKey && !e.metaKey) {
+  if (e.key === 'd' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (state.desktopActive) stopDesktopAudio(); else if (state.mode !== 'chord') startDesktopAudio();
   }
   if (e.key === 'h') playHint();
