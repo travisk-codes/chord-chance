@@ -2392,7 +2392,7 @@ function clearAllStats() {
 // ─── INTERVAL DISPLAY ──────────────────────────────────────────────────────
 
 function renderIntervalDisplay(item) {
-  if (!item || state.mode !== 'chord' || !item.chord || !state.showScaleDegrees) {
+  if (!item || state.mode !== 'chord' || !item.chord || !state.showScaleDegrees || state.staffNotationMode) {
     intervalDisplay.textContent = '';
     intervalDisplay.style.opacity = '0';
     return;
@@ -2929,6 +2929,8 @@ document.addEventListener('click', e => {
     const cur = history[histIdx];
     if (cur) {
       renderStaffNotation(cur);
+      renderIntervalDisplay(cur);
+      renderInversionLabel(cur);
       // Hide/show chord quality text
       if (state.staffNotationMode) {
         chordQuality.style.opacity = '0';
