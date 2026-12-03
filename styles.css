@@ -1185,6 +1185,7 @@ kbd {
   font-weight: 600;
   padding: 9px 18px;
   border-radius: 24px;
+  max-width: min(92vw, 440px);
   box-shadow: 0 4px 20px rgba(0,0,0,0.35);
   opacity: 0;
   transform: translateY(-8px) scale(0.96);

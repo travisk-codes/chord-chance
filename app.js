@@ -157,7 +157,7 @@ const state = {
 };
 
 function anyInputActive() {
-  return state.micActive || state.midiActive;
+  return state.micActive || state.desktopActive || state.midiActive;
 }
 
 const stats = {
@@ -509,6 +509,15 @@ function nextItem(avoidCurrent = true) {
 
 let beepCtx = null;
 
+// Desktop-audio capture also records this page's own sounds (hint, chime, ticks, MIDI synth),
+// so detection ignores input until they've finished. The tail covers output + capture latency
+// and the analyser's 4096-sample window.
+const SELF_SOUND_TAIL_MS = 300;
+let selfSoundUntil = 0;
+function markSelfSound(sec) {
+  selfSoundUntil = Math.max(selfSoundUntil, performance.now() + sec * 1000 + SELF_SOUND_TAIL_MS);
+}
+
 function ensureBeepCtx() {
   if (!beepCtx) beepCtx = new (window.AudioContext || window.webkitAudioContext)();
   if (beepCtx.state === 'suspended') beepCtx.resume();
@@ -530,6 +539,7 @@ function playTone(freq, vol = 0.2, dur = 0.5, type = 'triangle') {
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
     osc.start(now);
     osc.stop(now + dur);
+    markSelfSound(dur);
   } catch(e) {}
 }
 
@@ -554,6 +564,7 @@ function playCorrectChime() {
       osc.start(now + delay);
       osc.stop(now + delay + 0.5);
     });
+    markSelfSound(0.56);
   } catch(e) {}
 }
 
@@ -740,6 +751,13 @@ function startAudioPipeline(stream) {
     for (let i = 0; i < floatData.length; i++) lvl += floatData[i] * floatData[i];
     audioBar.style.width = Math.min(Math.sqrt(lvl / floatData.length) * 500, 100) + '%';
 
+    // The hold timer can't be verified while input is ignored, so it restarts afterwards
+    if (state.desktopActive && performance.now() < selfSoundUntil) {
+      if (pendingCorrectTimer) { clearTimeout(pendingCorrectTimer); pendingCorrectTimer = null; }
+      state.audioLoop = requestAnimationFrame(audioTick);
+      return;
+    }
+
     const { result, detected } = evaluateAudio(floatData, byteFreqData, state.audioCtx.sampleRate, FFT_SIZE);
     if (!state.earMode) {
       if (result === lastResult && detected === lastDetected) {
@@ -791,6 +809,7 @@ function stopAudioPipeline() {
 async function startMic() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    if (state.desktopActive) stopDesktopAudio();
     startAudioPipeline(stream);
     state.micActive = true;
     micBtn.classList.add('active-input');
@@ -804,6 +823,63 @@ function stopMic() {
   stopAudioPipeline();
   state.micActive = false;
   micBtn.classList.remove('active-input');
+  setFeedbackState('neutral');
+  updateStatsUI();
+}
+
+// ─── DESKTOP AUDIO ─────────────────────────────────────────────────────────
+
+const DESKTOP_AUDIO_SUPPORTED = !!navigator.mediaDevices?.getDisplayMedia;
+let desktopStarting = false;
+
+async function startDesktopAudio() {
+  if (desktopStarting || state.desktopActive) return;
+  if (!DESKTOP_AUDIO_SUPPORTED) {
+    showToast('Desktop audio needs Chrome or Edge on a computer', '🖥️', 5000);
+    return;
+  }
+  desktopStarting = true;
+  let stream;
+  try {
+    // Browsers only offer system audio alongside a screen share; the video is never used
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: 'monitor', frameRate: { max: 1 }, width: { max: 320 }, height: { max: 240 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: 'include',
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'exclude',
+    });
+  } catch (err) {
+    if (err.name === 'NotAllowedError' && /system/i.test(err.message)) {
+      showToast('Your OS blocked screen & audio capture — allow this browser in your privacy settings', '🔒', 7000);
+    } else if (err.name !== 'NotAllowedError' && err.name !== 'AbortError') {
+      console.warn('Desktop audio capture failed:', err);
+      showToast('Couldn’t start desktop audio capture', '⚠️', 5000);
+    }
+    return;
+  } finally {
+    desktopStarting = false;
+  }
+
+  const track = stream.getAudioTracks()[0];
+  if (!track || state.mode === 'chord') {
+    stream.getTracks().forEach(t => t.stop());
+    if (!track) showToast('No audio was shared — pick “Entire screen” and turn on “Share system audio”', '🔇', 7000);
+    return;
+  }
+  if (state.micActive) stopMic();
+  startAudioPipeline(stream);
+  state.desktopActive = true;
+  desktopBtn.classList.add('active-input');
+  // Fires when the user clicks the browser's "Stop sharing"
+  track.addEventListener('ended', () => { if (state.audioStream === stream) stopDesktopAudio(); });
+}
+
+function stopDesktopAudio() {
+  cancelAutoAdvance();
+  stopAudioPipeline();
+  state.desktopActive = false;
+  desktopBtn.classList.remove('active-input');
   setFeedbackState('neutral');
   updateStatsUI();
 }
@@ -1034,6 +1110,7 @@ function playMidiNote(midiNote, velocity = 100) {
       osc.start(now);
       osc.stop(now + 1.9);
     });
+    markSelfSound(1.9);
   } catch(e) {}
 }
 
@@ -1121,6 +1198,7 @@ const notesWarn         = document.getElementById('notesWarn');
 const accWarn           = document.getElementById('accWarn');
 const chordsWarn        = document.getElementById('chordsWarn');
 const micBtn            = document.getElementById('micBtn');
+const desktopBtn        = document.getElementById('desktopBtn');
 const midiBtn           = document.getElementById('midiBtn');
 const audioLevel        = document.getElementById('audioLevel');
 const audioBar          = document.getElementById('audioBar');
@@ -1815,7 +1893,7 @@ function fmtDuration(ms) {
 }
 
 // Toast notifications
-function showToast(msg, icon) {
+function showToast(msg, icon, ms = 2800) {
   const container = document.getElementById('toastContainer');
   if (!container) return;
   const el = document.createElement('div');
@@ -1823,8 +1901,8 @@ function showToast(msg, icon) {
   el.innerHTML = icon ? `<span class="toast-icon">${icon}</span><span>${msg}</span>` : `<span>${msg}</span>`;
   container.appendChild(el);
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('toast-in')));
-  setTimeout(() => el.classList.remove('toast-in'), 2800);
-  setTimeout(() => el.remove(), 3200);
+  setTimeout(() => el.classList.remove('toast-in'), ms);
+  setTimeout(() => el.remove(), ms + 400);
 }
 
 const CORRECT_MILESTONES = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
@@ -2352,9 +2430,11 @@ function updateModeUI() {
   void modeLabel.offsetWidth;
   modeLabel.style.animation = '';
   chordSection.style.display = state.mode === 'chord' ? '' : 'none';
-  // Mic not useful in chord mode — hide button and stop if active
+  // Mic / desktop audio not useful in chord mode — hide buttons and stop if active
   micBtn.style.display = state.mode === 'chord' ? 'none' : '';
   if (state.mode === 'chord' && state.micActive) stopMic();
+  desktopBtn.style.display = (state.mode === 'chord' || !DESKTOP_AUDIO_SUPPORTED) ? 'none' : '';
+  if (state.mode === 'chord' && state.desktopActive) stopDesktopAudio();
   document.querySelectorAll('.mode-btn').forEach(b => {
     if (b.dataset.mode === 'ear') {
       b.classList.toggle('active', state.earMode);
@@ -2901,6 +2981,10 @@ micBtn.addEventListener('click', () => {
   if (state.micActive) stopMic(); else startMic();
 });
 
+desktopBtn.addEventListener('click', () => {
+  if (state.desktopActive) stopDesktopAudio(); else startDesktopAudio();
+});
+
 
 midiBtn.addEventListener('click', () => {
   if (state.midiActive) stopMidi(); else startMidi();
@@ -3024,6 +3108,9 @@ document.addEventListener('keydown', e => {
   if (e.code === 'ArrowLeft')  goBack();
   if (e.key === 's')           openPanel(panelApp);
   if (e.key === 'm') { if (state.micActive) stopMic(); else startMic(); }
+  if (e.key === 'd' && !e.ctrlKey && !e.metaKey) {
+    if (state.desktopActive) stopDesktopAudio(); else if (state.mode !== 'chord') startDesktopAudio();
+  }
   if (e.key === 'h') playHint();
   if (e.key === 'e') {
     if (state.mode === 'note') { state.mode = 'chord'; state.earMode = true; }
