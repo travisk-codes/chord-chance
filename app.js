@@ -741,6 +741,8 @@ function startAudioPipeline(stream) {
   const CONFIRM = 4;
   const CORRECT_HOLD_MS = 200; // must hold correct for this long before registering
   let pendingCorrectTimer = null;
+  // Desktop audio that never produces sound usually means the DAW bypasses the OS mixer (ASIO)
+  let heardAnything = false, quietMs = 0, lastTickAt = performance.now();
 
   function audioTick() {
     if (!state.playing) { state.audioLoop = requestAnimationFrame(audioTick); return; }
@@ -751,8 +753,22 @@ function startAudioPipeline(stream) {
     for (let i = 0; i < floatData.length; i++) lvl += floatData[i] * floatData[i];
     audioBar.style.width = Math.min(Math.sqrt(lvl / floatData.length) * 500, 100) + '%';
 
+    const now = performance.now();
+    const ignoringSelf = state.desktopActive && desktopHearsSelf && now < selfSoundUntil;
+
+    if (state.desktopActive && !heardAnything) {
+      // Level during ignored frames is our own sound, so it can't count as heard
+      if (!ignoringSelf && Math.sqrt(lvl / floatData.length) >= getMicThreshold()) heardAnything = true;
+      else quietMs += Math.min(now - lastTickAt, 100); // capped so pauses / hidden-tab gaps don't count
+      lastTickAt = now;
+      if (!heardAnything && quietMs > 10000) {
+        heardAnything = true; // warn once per capture
+        showToast('Desktop audio is silent — your DAW must play through the computer’s default output (on Windows use WASAPI, MME or DirectX, not ASIO)', '🔇', 10000);
+      }
+    }
+
     // The hold timer can't be verified while input is ignored, so it restarts afterwards
-    if (state.desktopActive && performance.now() < selfSoundUntil) {
+    if (ignoringSelf) {
       if (pendingCorrectTimer) { clearTimeout(pendingCorrectTimer); pendingCorrectTimer = null; }
       state.audioLoop = requestAnimationFrame(audioTick);
       return;
@@ -831,6 +847,7 @@ function stopMic() {
 
 const DESKTOP_AUDIO_SUPPORTED = !!navigator.mediaDevices?.getDisplayMedia;
 let desktopStarting = false;
+let desktopHearsSelf = true; // false when the browser confirms our own sounds are excluded from the capture
 
 async function startDesktopAudio() {
   if (desktopStarting || state.desktopActive) return;
@@ -839,16 +856,25 @@ async function startDesktopAudio() {
     return;
   }
   desktopStarting = true;
+  const controller = window.CaptureController ? new CaptureController() : undefined;
   let stream;
   try {
-    // Browsers only offer system audio alongside a screen share; the video is never used
+    // Browsers only offer system audio alongside a screen share; the video is never used.
+    // restrictOwnAudio / windowAudio:'window' keep this page's own sounds out where supported.
     stream = await navigator.mediaDevices.getDisplayMedia({
       video: { displaySurface: 'monitor', frameRate: { max: 1 }, width: { max: 320 }, height: { max: 240 } },
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true },
       systemAudio: 'include',
+      windowAudio: 'window',
       selfBrowserSurface: 'exclude',
       surfaceSwitching: 'exclude',
+      controller,
     });
+    // Sharing a window would otherwise raise it (e.g. the DAW) over this page ~1 s later,
+    // and a covered page stops running detection
+    if (controller && stream.getVideoTracks()[0]?.getSettings().displaySurface !== 'monitor') {
+      try { controller.setFocusBehavior('no-focus-change'); } catch (e) {}
+    }
   } catch (err) {
     if (err.name === 'NotAllowedError' && /system/i.test(err.message)) {
       showToast('Your OS blocked screen & audio capture — allow this browser in your privacy settings', '🔒', 7000);
@@ -862,12 +888,18 @@ async function startDesktopAudio() {
   }
 
   const track = stream.getAudioTracks()[0];
-  if (!track || state.mode === 'chord') {
+  if (!track || track.readyState === 'ended' || state.mode === 'chord') {
     stream.getTracks().forEach(t => t.stop());
-    if (!track) showToast('No audio was shared — pick “Entire screen” and turn on “Share system audio”', '🔇', 7000);
+    if (!track) {
+      showToast('No audio was shared — pick “Entire screen” and turn on its audio switch (“Also share system audio”)', '🔇', 8000);
+    } else if (track.readyState === 'ended') {
+      // macOS hands back an already-ended track when system audio recording isn't allowed
+      showToast('Audio capture was blocked — allow this browser under System Settings › Privacy & Security › Screen & System Audio Recording, then restart it', '🔒', 9000);
+    }
     return;
   }
   if (state.micActive) stopMic();
+  desktopHearsSelf = !(track.getSettings().restrictOwnAudio === true || track.label === 'Application Audio');
   startAudioPipeline(stream);
   state.desktopActive = true;
   desktopBtn.classList.add('active-input');
